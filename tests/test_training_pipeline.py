@@ -62,6 +62,7 @@ def test_pipeline_requires_explicit_dataset_root_and_cleans_up(tmp_path, monkeyp
         upload_to_hf=True,
         use_wandb=None,
         backup_every_n_epochs=10,
+        require_gpu=False,
         epochs=25,
     )
     cleanup.assert_called_once_with(training.WORKING_DIR, "example")
@@ -381,6 +382,7 @@ def test_require_gpu_fails_fast_when_cuda_unavailable(tmp_path, monkeypatch):
         == tmp_path / "best.pt"
     )
     fit.assert_called_once()
+    assert fit.call_args.kwargs["require_gpu"] is True
 
 
 def test_wandb_logs_monitoring_curves_and_summary(tmp_path, monkeypatch):

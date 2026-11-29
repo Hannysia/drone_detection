@@ -23,17 +23,21 @@ except ImportError:
 
 def get_configured_tracker(tracker_name: str, config: dict, fps: int):
     """Factory to initialize a tracker with dynamic configurations."""
+    fps_int = int(fps)
+    if fps_int <= 0:
+        raise ValueError(f"fps must be positive, got {fps}")
     if tracker_name.lower() == "bytetrack":
         return ByteTrack(
             track_thresh=config.get("track_thresh", 0.5),
             match_thresh=config.get("match_thresh", 0.8),
-            track_buffer=int(config.get("track_buffer", fps))
+            track_buffer=int(config.get("track_buffer", 30)),
+            frame_rate=fps_int,
         )
     elif tracker_name.lower() == "ocsort":
         return OcSort(
             det_thresh=config.get("det_thresh", 0.5),
-            max_age=int(config.get("max_age", fps)),
-            iou_threshold=config.get("iou_threshold", 0.3)
+            max_age=int(config.get("max_age", fps_int)),
+            iou_threshold=config.get("iou_threshold", 0.3),
         )
     else:
         raise ValueError(f"Unknown tracker type: {tracker_name}")
@@ -111,7 +115,7 @@ def run_tracking_pipeline(
                 for det in frame_dets:
                     left, top, w, h = det[2:6]
                     conf = det[6] if (detections_source_dir is not None and det[6] > 0) else 1.0
-                    cls = 1
+                    cls = 0
                     tracker_input.append([left, top, left + w, top + h, conf, cls])
                 
             tracker_input = np.array(tracker_input) if len(tracker_input) > 0 else np.empty((0, 6))

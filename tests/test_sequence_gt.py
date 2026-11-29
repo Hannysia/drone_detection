@@ -235,3 +235,61 @@ def test_run_yolo_inference_for_tracking_uses_rect_false_and_curated_mapping(tmp
     assert len(lines) == 2
     assert lines[0].startswith("1,-1,10.00,10.00,20.00,20.00,0.9000")
     assert lines[1].startswith("2,-1,20.00,20.00,20.00,20.00,0.8500")
+
+
+def test_get_configured_tracker_scales_bytetrack_frame_rate_and_validates_fps():
+    tracker_60 = tracking.get_configured_tracker(
+        "bytetrack",
+        {"track_thresh": 0.5, "match_thresh": 0.8, "track_buffer": 15},
+        fps=60,
+    )
+    tracker_default_buf = tracking.get_configured_tracker("bytetrack", {}, fps=60)
+    assert tracker_60.max_time_lost == 30
+    assert tracker_default_buf.max_time_lost == 60
+    with pytest.raises(ValueError, match="fps must be positive"):
+        tracking.get_configured_tracker("bytetrack", {}, fps=0)
+
+
+def test_run_tracking_pipeline_passes_class_zero_and_sequence_fps(tmp_path, monkeypatch):
+    dataset_dir = tmp_path / "mot"
+    seq_dir = dataset_dir / "drone-val" / "seq_a"
+    (seq_dir / "gt").mkdir(parents=True)
+    (seq_dir / "seqinfo.ini").write_text(
+        "[Sequence]\nimWidth=640\nimHeight=480\nframeRate=60\nseqLength=1\n",
+        encoding="utf-8",
+    )
+    (seq_dir / "gt" / "gt.txt").write_text("1,1,10,20,30,40,1,1,1\n", encoding="utf-8")
+    out_dir = tmp_path / "trackers"
+
+    captured = {}
+
+    class _FakeTracker:
+        def __init__(self):
+            self.inputs = []
+
+        def update(self, dets, img):
+            self.inputs.append(dets.copy())
+            return np.array([[10.0, 20.0, 40.0, 60.0, 1.0, 1.0, 0.0]], dtype=float)
+
+    fake_tracker = _FakeTracker()
+
+    def fake_get_tracker(name, cfg, fps):
+        captured["args"] = (name, cfg, fps)
+        return fake_tracker
+
+    monkeypatch.setattr(tracking, "get_configured_tracker", fake_get_tracker)
+
+    tracking.run_tracking_pipeline(
+        split_name="val",
+        tracker_name="bytetrack",
+        tracker_config={"track_buffer": 15},
+        run_dir_name="run_1",
+        dataset_base_dir=dataset_dir,
+        trackers_out_dir=out_dir,
+    )
+
+    assert captured["args"] == ("bytetrack", {"track_buffer": 15}, 60)
+    assert len(fake_tracker.inputs) == 1
+    assert fake_tracker.inputs[0].shape == (1, 6)
+    assert fake_tracker.inputs[0][0, 5] == 0.0
+    assert (out_dir / "drone-val" / "run_1" / "data" / "seq_a.txt").is_file()

@@ -433,6 +433,7 @@ def run_full_pipeline(
             upload_to_hf=upload_to_hf,
             use_wandb=use_wandb,
             backup_every_n_epochs=backup_every_n_epochs,
+            require_gpu=require_gpu,
             **train_kwargs,
         )
     finally:
