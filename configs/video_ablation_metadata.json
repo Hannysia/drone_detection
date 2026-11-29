@@ -11,6 +11,18 @@
       "max_age": 15
     }
   },
+  "tracker_configs_640": {
+    "bytetrack": {
+      "match_thresh": 0.9,
+      "track_buffer": 30,
+      "track_thresh": 0.25
+    },
+    "ocsort": {
+      "det_thresh": 0.25,
+      "iou_threshold": 0.2,
+      "max_age": 15
+    }
+  },
   "max_lost_frames": 3,
   "model_1280": "E:\\bachelor_data\\working\\quantization\\1280\\yolo26n_run_with_negatives_best_int8_1280_openvino_model",
   "model_640": "E:\\bachelor_data\\working\\quantization\\640\\yolo26n_run_with_negatives_best_int8_640_openvino_model",
