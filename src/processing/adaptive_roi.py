@@ -577,7 +577,7 @@ class AdaptiveROIRunner:
                 elif state == "track":
                     lost_frames += 1
                     forecaster.update(None, dt_frames=dt_frames, frame_wh=(frame_w, frame_h))
-                    if target_track_id is None or lost_frames > self.config.max_lost_frames:
+                    if lost_frames > self.config.max_lost_frames:
                         state = "search"
                         target_track_id = None
                         lost_frames = 0

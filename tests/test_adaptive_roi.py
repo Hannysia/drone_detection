@@ -304,3 +304,48 @@ def test_openvino_detector_compiles_once_with_latency_hint(tmp_path, monkeypatch
     assert detector.predict(frame).shape == (0, 6)
     assert len(compiled_calls) == 2
     assert fake_core.compile_model.call_count == 1
+
+
+def test_adaptive_roi_runner_respects_max_lost_frames_during_bytetrack_warmup():
+    gt_centers = {
+        1: None,
+        2: (500.0, 350.0),
+        3: None,
+        4: (504.0, 352.0),
+        5: (508.0, 354.0),
+        6: None,
+        7: None,
+        8: None,
+        9: None,
+    }
+    search_det = _ExactCropDetector(gt_centers, expect_crop=False)
+    track_det = _ExactCropDetector(gt_centers, expect_crop=True)
+    frames = [
+        {"mot_frame": idx, "dt_frames": 1, "bgr_image": _make_coord_frame(idx, 1280, 720)}
+        for idx in range(1, 10)
+    ]
+    runner = adaptive_roi.AdaptiveROIRunner(
+        search_detector=search_det,
+        track_detector=track_det,
+        config=adaptive_roi.AdaptiveROIConfig(
+            mode="roi_static",
+            tracker_name="bytetrack",
+            tracker_config={"track_thresh": 0.5, "match_thresh": 0.8, "track_buffer": 10},
+            fps=30,
+            max_lost_frames=2,
+        ),
+    )
+
+    result = runner.run_sequence(frames, return_frame_records=True)
+    records = result["frame_records"]
+
+    assert records[1]["target_track_id"] is None
+    assert records[1]["state_after"] == "track"
+    assert records[2]["mode_used"] == "track_640"
+    assert records[2]["state_after"] == "track"
+    assert records[2]["lost_frames"] == 1
+    assert records[4]["target_track_id"] is not None
+    assert [c[0] for c in search_det.calls] == [1, 2, 9]
+    assert [c[0] for c in track_det.calls] == [3, 4, 5, 6, 7, 8]
+    assert result["search_to_track_transitions"] == 1
+    assert result["track_to_search_transitions"] == 1
