@@ -1,4 +1,4 @@
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 import logging
 from pathlib import Path
 import cv2
@@ -340,7 +340,7 @@ def _compute_prf_metrics(tp: int, fp: int, fn: int) -> tuple[float, float, float
 
 
 def run_dataset_predictions_db(
-    model: YOLO,
+    model: YOLO | None,
     dataset_root: Path,
     imgsz: int = 1280,
     *,
@@ -350,8 +350,12 @@ def run_dataset_predictions_db(
     source_path: Path | None = None,
     allowed_splits: tuple[str, ...] = ("val", "test"),
     device: str | int | None = None,
+    predict_fn: Callable[[np.ndarray], list[list[float]]] | None = None,
 ) -> list[dict]:
     """Collects predictions for manifest-selected frames using collection_conf."""
+    if predict_fn is None and model is None:
+        raise ValueError("Provide either model or predict_fn")
+
     selected_frames = select_manifest_frames(
         Path(dataset_root),
         split=split,
@@ -362,7 +366,28 @@ def run_dataset_predictions_db(
 
     log.info("Found %d active manifest images for split %r.", len(selected_frames), split)
 
-    target_device = _resolve_device(device)
+    if predict_fn is None:
+        target_device = _resolve_device(device)
+
+        def _infer_boxes(bgr_img: np.ndarray) -> list[list[float]]:
+            results = model.predict(
+                bgr_img,
+                imgsz=imgsz,
+                conf=collection_conf,
+                verbose=False,
+                device=target_device,
+                rect=False,
+            )[0]
+            boxes = []
+            if results.boxes is not None:
+                for box in results.boxes:
+                    coords = box.xyxy[0].cpu().numpy()
+                    conf = float(box.conf[0].cpu().numpy())
+                    boxes.append([coords[0], coords[1], coords[2], coords[3], conf])
+            return boxes
+    else:
+        _infer_boxes = predict_fn
+
     raw_database = []
 
     for img_path, category in tqdm(selected_frames, desc="Running Evaluation Inference"):
@@ -402,20 +427,7 @@ def run_dataset_predictions_db(
             if not gt_boxes:
                 raise ValueError(f"Positive image has no annotated boxes: {txt_path}")
 
-        results = model.predict(
-            img,
-            imgsz=imgsz,
-            conf=collection_conf,
-            verbose=False,
-            device=target_device,
-            rect=False,
-        )[0]
-        pred_boxes = []
-        if results.boxes is not None:
-            for box in results.boxes:
-                coords = box.xyxy[0].cpu().numpy()
-                conf = float(box.conf[0].cpu().numpy())
-                pred_boxes.append([coords[0], coords[1], coords[2], coords[3], conf])
+        pred_boxes = _infer_boxes(img)
 
         raw_database.append({
             "filename": img_path.name,

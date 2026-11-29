@@ -39,6 +39,7 @@ from src.config import (
     YOLO_MODEL_STEM,
     get_quantized_model_paths,
 )
+from src.processing.adaptive_roi import OpenVINOYOLODetector
 from src.processing.dataset import parse_frame_filename_logic
 from src.processing.diagnostics import letterbox_image
 from src.processing.evaluation import (
@@ -1452,17 +1453,23 @@ def benchmark_stage_model(
         n_benchmark=n_benchmark,
     )
 
-    yolo_model = _load_yolo_for_artifact(artifact_path)
+    if artifact_path.is_dir():
+        ov_detector = OpenVINOYOLODetector(artifact_path, imgsz=imgsz, conf_thres=e2e_conf)
 
-    def _run_e2e(frame: np.ndarray) -> None:
-        yolo_model.predict(
-            frame,
-            imgsz=imgsz,
-            conf=e2e_conf,
-            device="cpu",
-            rect=False,
-            verbose=False,
-        )
+        def _run_e2e(frame: np.ndarray) -> None:
+            ov_detector.predict(frame, conf_thres=e2e_conf)
+    else:
+        yolo_model = _load_yolo_for_artifact(artifact_path)
+
+        def _run_e2e(frame: np.ndarray) -> None:
+            yolo_model.predict(
+                frame,
+                imgsz=imgsz,
+                conf=e2e_conf,
+                device="cpu",
+                rect=False,
+                verbose=False,
+            )
 
     e2e_stats = _time_inference_loop(
         _run_e2e,
@@ -1572,8 +1579,24 @@ def evaluate_quantized_stage(
     if eval_split not in {"val", "test"}:
         raise ValueError(f"eval_split must be 'val' or 'test', got {eval_split!r}")
 
-    yolo_model = _load_yolo_for_artifact(Path(artifact_path))
+    resolved_artifact = Path(artifact_path)
     raw_conf = min(float(collection_conf), 0.001)
+    if resolved_artifact.is_dir():
+        ov_detector = OpenVINOYOLODetector(
+            resolved_artifact,
+            imgsz=imgsz,
+            conf_thres=raw_conf,
+        )
+
+        def _predict_ov(img: np.ndarray) -> list[list[float]]:
+            return ov_detector.predict(img, conf_thres=raw_conf)[:, :5].tolist()
+
+        yolo_model = None
+        predict_fn = _predict_ov
+    else:
+        yolo_model = _load_yolo_for_artifact(resolved_artifact)
+        predict_fn = None
+
     raw_db = run_dataset_predictions_db(
         yolo_model,
         Path(dataset_root),
@@ -1584,6 +1607,7 @@ def evaluate_quantized_stage(
         source_path=source_path,
         allowed_splits=("val", "test"),
         device="cpu",
+        predict_fn=predict_fn,
     )
     map50, map50_95 = _compute_coco_map_metrics(raw_db)
     slice_db = _filter_raw_database(raw_db, collection_conf) if raw_conf < collection_conf else raw_db

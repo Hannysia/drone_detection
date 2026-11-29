@@ -1701,3 +1701,98 @@ def test_run_cpu_quantization_ablation_uses_moving_avg_head_fp32_and_checks_resu
     cli = _load_quantize_cli_module()
     with pytest.raises(SystemExit):
         cli.main(["--calibrate-method", "Entropy", "--onnx-moving-average"])
+
+
+def test_benchmark_stage_model_uses_direct_openvino_detector_without_yolo(tmp_path, monkeypatch):
+    ov_dir = tmp_path / "model_openvino_model"
+    ov_dir.mkdir()
+    (ov_dir / "model.xml").write_text("<net/>", encoding="utf-8")
+    (ov_dir / "model.bin").write_bytes(b"bin")
+    bgr = np.full((32, 48, 3), 128, dtype=np.uint8)
+    nchw = quantization._bgr_to_nchw(bgr, imgsz=32)
+
+    predict_calls = []
+
+    class _FakeOVDetector:
+        def __init__(self, model_dir, *, imgsz, conf_thres):
+            assert Path(model_dir) == ov_dir
+            assert imgsz == 32
+            assert conf_thres == pytest.approx(0.25)
+
+        def predict(self, frame, *, conf_thres=None):
+            predict_calls.append(conf_thres)
+            return np.empty((0, 6), dtype=np.float32)
+
+    monkeypatch.setattr(quantization, "_build_openvino_compute_runner", lambda p: (lambda t: None))
+    monkeypatch.setattr(quantization, "OpenVINOYOLODetector", _FakeOVDetector)
+    monkeypatch.setattr(
+        quantization,
+        "_load_yolo_for_artifact",
+        Mock(side_effect=AssertionError("YOLO wrapper must not be used for OpenVINO")),
+    )
+
+    stats = quantization.benchmark_stage_model(
+        ov_dir,
+        [bgr],
+        [nchw],
+        imgsz=32,
+        n_warmup=1,
+        n_benchmark=2,
+    )
+
+    assert len(predict_calls) == 3
+    assert stats["e2e_mean_ms"] > 0.0
+    assert stats["e2e_fps"] > 0.0
+
+
+def test_evaluate_quantized_stage_uses_openvino_detector_directly(tmp_path, monkeypatch):
+    rows = [
+        {"filename": "quad_rgb_sky_001_f0001.jpg", "split": "val", "category": "positive", "excluded_at": ""},
+        {"filename": "quad_rgb_sky_001_f0002.jpg", "split": "val", "category": "negative", "excluded_at": ""},
+    ]
+    root, manifest_path = _write_calibration_bundle(tmp_path, rows)
+    pos_img = root / "val" / CATEGORY_DIRS["positive"] / "quad_rgb_sky_001_f0001.jpg"
+    assert cv2.imwrite(str(pos_img), np.full((32, 48, 3), 200, dtype=np.uint8))
+
+    ov_dir = tmp_path / "model_openvino_model"
+    ov_dir.mkdir()
+    (ov_dir / "model.xml").write_text("<net/>", encoding="utf-8")
+    (ov_dir / "model.bin").write_bytes(b"bin")
+
+    calls = []
+
+    class _FakeOVDetector:
+        def __init__(self, model_dir, *, imgsz, conf_thres):
+            assert Path(model_dir) == ov_dir
+            assert imgsz == 640
+            assert conf_thres == pytest.approx(0.001)
+
+        def predict(self, frame, *, conf_thres=None):
+            calls.append(conf_thres)
+            if int(frame[0, 0, 0]) > 150:
+                return np.array([[19.2, 12.8, 28.8, 19.2, 0.90, 0.0]], dtype=np.float32)
+            return np.empty((0, 6), dtype=np.float32)
+
+    monkeypatch.setattr(quantization, "OpenVINOYOLODetector", _FakeOVDetector)
+    monkeypatch.setattr(
+        quantization,
+        "_load_yolo_for_artifact",
+        Mock(side_effect=AssertionError("YOLO wrapper must not be used for OpenVINO")),
+    )
+
+    report = quantization.evaluate_quantized_stage(
+        ov_dir,
+        root,
+        None,
+        "openvino_int8",
+        imgsz=640,
+        eval_split="val",
+        collection_conf=0.01,
+        manifest_path=manifest_path,
+    )
+
+    assert len(calls) == 2
+    assert all(c == pytest.approx(0.001) for c in calls)
+    assert report["metrics"]["mAP50"] == pytest.approx(1.0)
+    assert report["metrics"]["AP50_small"] == pytest.approx(1.0)
+    assert report["metrics"]["Mean Neg FA Rate (%)"] == pytest.approx(0.0)

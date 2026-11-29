@@ -611,3 +611,39 @@ def test_predictions_db_respects_explicit_cpu_device(tmp_path, monkeypatch):
     assert model.predict.call_args.kwargs["device"] == "cpu"
     assert model.predict.call_args.kwargs["conf"] == 0.01
     assert model.predict.call_args.kwargs["rect"] is False
+
+
+def test_run_dataset_predictions_db_supports_predict_fn_without_yolo_model(tmp_path):
+    root, manifest_path = _write_eval_bundle(
+        tmp_path,
+        [{"filename": "va_pos.jpg", "split": "val", "category": "positive", "excluded_at": ""}],
+    )
+
+    with pytest.raises(ValueError, match="Provide either model or predict_fn"):
+        run_dataset_predictions_db(
+            None,
+            root,
+            collection_conf=0.01,
+            split="val",
+            manifest_path=manifest_path,
+        )
+
+    called = []
+
+    def _predict(img):
+        called.append(img.shape)
+        return [[4.0, 4.0, 6.0, 6.0, 0.88]]
+
+    rows = run_dataset_predictions_db(
+        None,
+        root,
+        imgsz=640,
+        collection_conf=0.01,
+        split="val",
+        manifest_path=manifest_path,
+        predict_fn=_predict,
+    )
+
+    assert called == [(10, 10, 3)]
+    assert len(rows) == 1
+    assert rows[0]["pred_boxes"] == [[4.0, 4.0, 6.0, 6.0, 0.88]]
