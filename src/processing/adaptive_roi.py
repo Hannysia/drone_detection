@@ -17,7 +17,12 @@ class DetectorLike(Protocol):
         ...
 
 
-def _build_openvino_runner(model_dir: Path) -> Callable[[np.ndarray], np.ndarray]:
+def _build_openvino_runner(
+    model_dir: Path,
+    *,
+    imgsz: int | None = None,
+    warmup: bool = True,
+) -> Callable[[np.ndarray], np.ndarray]:
     import openvino as ov
 
     model_dir = Path(model_dir)
@@ -33,12 +38,32 @@ def _build_openvino_runner(model_dir: Path) -> Callable[[np.ndarray], np.ndarray
 
     core = ov.Core()
     ov_model = core.read_model(model=str(xml_path), weights=str(bin_path))
+
+    ppp = ov.preprocess.PrePostProcessor(ov_model)
+    inp = ppp.input()
+    (
+        inp.tensor()
+        .set_element_type(ov.Type.u8)
+        .set_layout(ov.Layout("NHWC"))
+        .set_color_format(ov.preprocess.ColorFormat.BGR)
+    )
+    inp.model().set_layout(ov.Layout("NCHW"))
+    (
+        inp.preprocess()
+        .convert_color(ov.preprocess.ColorFormat.RGB)
+        .convert_element_type(ov.Type.f32)
+        .scale(255.0)
+    )
+    ov_model = ppp.build()
+
     compiled = core.compile_model(
         ov_model,
         device_name="CPU",
         config={"PERFORMANCE_HINT": "LATENCY"},
     )
     output_port = compiled.output(0)
+    if warmup and imgsz is not None:
+        compiled(np.zeros((1, int(imgsz), int(imgsz), 3), dtype=np.uint8))
 
     def _run(tensor: np.ndarray) -> np.ndarray:
         result = compiled(tensor)
@@ -115,6 +140,7 @@ class OpenVINOYOLODetector:
         target_classes: tuple[int, ...] | None = (0,),
         max_det: int = 300,
         runner: Callable[[np.ndarray], np.ndarray | dict] | None = None,
+        warmup: bool = True,
     ) -> None:
         if imgsz <= 0 or imgsz % 32 != 0:
             raise ValueError(f"imgsz must be a positive multiple of 32, got {imgsz}")
@@ -127,17 +153,20 @@ class OpenVINOYOLODetector:
         else:
             if model_dir is None:
                 raise ValueError("Provide either model_dir or a custom runner")
-            self._runner = _build_openvino_runner(model_dir)
+            self._runner = _build_openvino_runner(model_dir, imgsz=self.imgsz, warmup=warmup)
 
     def predict(self, bgr_image: np.ndarray, *, conf_thres: float | None = None) -> np.ndarray:
         """Runs preprocessing, compiled inference, and coordinate rescaling to input frame shape."""
         if bgr_image is None or bgr_image.ndim != 3 or bgr_image.shape[0] == 0 or bgr_image.shape[1] == 0:
             raise ValueError("bgr_image must be a non-empty HWC image")
         orig_h, orig_w = bgr_image.shape[:2]
-        rgb = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2RGB)
-        padded, content_box = letterbox_image(rgb, imgsz=self.imgsz)
-        chw = np.ascontiguousarray(padded.transpose(2, 0, 1), dtype=np.float32) * (1.0 / 255.0)
-        raw_output = self._runner(chw[None, ...])
+        padded, content_box = letterbox_image(bgr_image, imgsz=self.imgsz)
+        nhwc = (
+            padded
+            if padded.dtype == np.uint8 and padded.flags["C_CONTIGUOUS"]
+            else np.ascontiguousarray(padded, dtype=np.uint8)
+        )
+        raw_output = self._runner(nhwc[None, ...])
         threshold = self.conf_thres if conf_thres is None else float(conf_thres)
         return decode_end2end_predictions(
             raw_output,

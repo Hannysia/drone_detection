@@ -282,7 +282,7 @@ def test_openvino_detector_compiles_once_with_latency_hint(tmp_path, monkeypatch
     compiled_calls = []
 
     def fake_compiled(tensor):
-        compiled_calls.append(tensor.shape)
+        compiled_calls.append((tensor.shape, tensor.dtype))
         return {output_port: np.zeros((1, 0, 6), dtype=np.float32)}
 
     fake_compiled.output = Mock(return_value=output_port)
@@ -290,11 +290,42 @@ def test_openvino_detector_compiles_once_with_latency_hint(tmp_path, monkeypatch
         read_model=Mock(return_value="ov_model"),
         compile_model=Mock(return_value=fake_compiled),
     )
+
+    class _ChainStep:
+        def __getattr__(self, _name):
+            return lambda *a, **k: self
+
+    class _FakeInput:
+        def tensor(self):
+            return _ChainStep()
+
+        def model(self):
+            return _ChainStep()
+
+        def preprocess(self):
+            return _ChainStep()
+
+    class _FakePPP:
+        def __init__(self, model):
+            assert model == "ov_model"
+
+        def input(self):
+            return _FakeInput()
+
+        def build(self):
+            return "ov_model_ppp"
+
     monkeypatch.setattr(ov, "Core", Mock(return_value=fake_core))
+    monkeypatch.setattr(ov.preprocess, "PrePostProcessor", _FakePPP)
+    monkeypatch.setattr(
+        adaptive_roi.cv2,
+        "cvtColor",
+        Mock(side_effect=AssertionError("cvtColor must not run in Python")),
+    )
 
     detector = adaptive_roi.OpenVINOYOLODetector(ov_dir, imgsz=640)
     fake_core.compile_model.assert_called_once_with(
-        "ov_model",
+        "ov_model_ppp",
         device_name="CPU",
         config={"PERFORMANCE_HINT": "LATENCY"},
     )
@@ -302,8 +333,40 @@ def test_openvino_detector_compiles_once_with_latency_hint(tmp_path, monkeypatch
     frame = np.zeros((640, 640, 3), dtype=np.uint8)
     assert detector.predict(frame).shape == (0, 6)
     assert detector.predict(frame).shape == (0, 6)
-    assert len(compiled_calls) == 2
+    assert compiled_calls == [((1, 640, 640, 3), np.uint8)] * 3
     assert fake_core.compile_model.call_count == 1
+
+
+def test_openvino_runner_prepostprocessor_matches_manual_nchw_preprocessing(tmp_path):
+    import onnx
+    from onnx import TensorProto, helper
+    import openvino as ov
+
+    graph = helper.make_graph(
+        [helper.make_node("Relu", ["images"], ["output0"], name="relu0")],
+        "tiny_ppp_test",
+        [helper.make_tensor_value_info("images", TensorProto.FLOAT, [1, 3, 64, 64])],
+        [helper.make_tensor_value_info("output0", TensorProto.FLOAT, [1, 3, 64, 64])],
+    )
+    onnx_model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    onnx_path = tmp_path / "tiny.onnx"
+    onnx.save(onnx_model, str(onnx_path))
+
+    ov_dir = tmp_path / "tiny_openvino_model"
+    ov_dir.mkdir()
+    ov_model = ov.Core().read_model(model=str(onnx_path))
+    ov.save_model(ov_model, str(ov_dir / "tiny.xml"), compress_to_fp16=False)
+
+    runner = adaptive_roi._build_openvino_runner(ov_dir, imgsz=64, warmup=True)
+    bgr = np.random.default_rng(7).integers(0, 256, size=(64, 64, 3), dtype=np.uint8)
+    actual = runner(bgr[None, ...])
+    expected = (
+        cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).transpose(2, 0, 1).astype(np.float32) * (1.0 / 255.0)
+    )[None, ...]
+
+    assert actual.shape == (1, 3, 64, 64)
+    assert actual.dtype == np.float32
+    assert np.allclose(actual, expected, atol=1e-5)
 
 
 def test_adaptive_roi_runner_respects_max_lost_frames_during_bytetrack_warmup():
