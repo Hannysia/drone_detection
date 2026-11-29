@@ -435,3 +435,95 @@ def test_video_ablation_cli_forwards_tracker_configs_640_on_test(tmp_path, monke
     assert captured["tracker_configs"]["bytetrack"]["track_thresh"] == 0.7
     assert captured["tracker_configs_640"]["bytetrack"]["track_thresh"] == 0.35
     assert captured["max_lost_frames"] == 7
+
+
+
+
+def test_run_video_ablation_on_test_sleeps_cooldown_only_between_executed_runs(tmp_path, monkeypatch):
+    sequences = _write_fake_sequence_bundle(tmp_path, "test", "quad_002", n_frames=2)
+    mot_dir = tmp_path / "mot_dataset"
+    ablation_dir = tmp_path / "video_ablation"
+    sleep_calls = []
+
+    monkeypatch.setattr(video_ablation.time, "sleep", sleep_calls.append)
+    monkeypatch.setattr(
+        video_ablation,
+        "run_trackeval",
+        lambda split_name, names, base, out: [
+            _write_summary(Path(out) / f"drone-{split_name}" / n, hota=65.0, idf1=68.0, mota=64.0)
+            for n in names
+        ],
+    )
+
+    cfgs = {"bytetrack": {"track_thresh": 0.5, "track_buffer": 15, "match_thresh": 0.9}}
+    with pytest.raises(ValueError, match="cooldown_seconds"):
+        video_ablation.run_video_ablation_on_test(
+            sequences,
+            _FixedBoxDetector(),
+            _FixedBoxDetector(),
+            mot_dir,
+            ablation_dir,
+            tracker_configs=cfgs,
+            modes=("full_1280",),
+            trackers=("bytetrack",),
+            cooldown_seconds=-1.0,
+        )
+
+    res = video_ablation.run_video_ablation_on_test(
+        sequences,
+        _FixedBoxDetector(),
+        _FixedBoxDetector(),
+        mot_dir,
+        ablation_dir,
+        tracker_configs=cfgs,
+        modes=("full_1280", "roi_static"),
+        trackers=("bytetrack",),
+        cooldown_seconds=12.0,
+    )
+    assert sleep_calls == [12.0]
+    assert res["metadata"]["cooldown_seconds"] == 12.0
+
+    sleep_calls.clear()
+    video_ablation.run_video_ablation_on_test(
+        sequences,
+        _FixedBoxDetector(),
+        _FixedBoxDetector(),
+        mot_dir,
+        ablation_dir,
+        tracker_configs=cfgs,
+        modes=("full_1280", "roi_static"),
+        trackers=("bytetrack",),
+        resume=True,
+        cooldown_seconds=12.0,
+    )
+    assert sleep_calls == []
+
+
+def test_video_ablation_cli_validates_and_forwards_cooldown_seconds(tmp_path, monkeypatch):
+    cli = _load_cli_module()
+    with pytest.raises(SystemExit):
+        cli.main(["--cooldown-seconds", "-5"])
+
+    monkeypatch.setenv("LOCAL_BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(cli, "build_openvino_detector_pair", lambda *a, **k: (Mock(), Mock()))
+    monkeypatch.setattr(cli, "load_curated_ablation_sequences", lambda *a, **k: {"seq": []})
+
+    ablation_dir = tmp_path / "working" / "video_ablation"
+    reports_dir = ablation_dir / "reports"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    (reports_dir / "video_ablation_metadata.json").write_text(
+        json.dumps({"tracker_configs": {"bytetrack": {"track_thresh": 0.7}}, "max_lost_frames": 3}),
+        encoding="utf-8",
+    )
+
+    captured = {}
+
+    def fake_test_ablation(*args, **kwargs):
+        captured.update(kwargs)
+        return {"results_df": pd.DataFrame(), "csv_path": reports_dir / "test.csv"}
+
+    monkeypatch.setattr(cli, "run_video_ablation_on_test", fake_test_ablation)
+    exit_code = cli.main(["--stage", "test", "--skip-prepare-gt", "--no-source-check", "--cooldown-seconds", "90"])
+
+    assert exit_code == 0
+    assert captured["cooldown_seconds"] == 90.0

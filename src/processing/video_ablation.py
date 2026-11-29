@@ -4,6 +4,7 @@ import itertools
 import json
 import logging
 from pathlib import Path
+import time
 from typing import Callable
 
 from huggingface_hub import snapshot_download
@@ -742,10 +743,14 @@ def run_video_ablation_on_test(
     seed_conf: float = 0.25,
     roi_crop_size: int = 640,
     resume: bool = False,
+    cooldown_seconds: float = 0.0,
     metadata_extra: dict[str, object] | None = None,
     frame_loader: Callable[[dict[str, object]], np.ndarray] = _read_sequence_frame,
 ) -> dict[str, object]:
     """Runs Full 1280, Resize 640, ROI Static, and ROI Kalman across frozen trackers on test."""
+    if cooldown_seconds < 0.0:
+        raise ValueError(f"cooldown_seconds must be non-negative, got {cooldown_seconds}")
+
     ablation_dir = Path(ablation_dir)
     mot_dataset_dir = Path(mot_dataset_dir)
     trackers_out_dir = ablation_dir / "trackers"
@@ -756,6 +761,7 @@ def run_video_ablation_on_test(
     run_specs: list[tuple[str, str, str]] = []
     telemetries: dict[str, dict[str, object]] = {}
     pending_trackeval: list[str] = []
+    executed_runs = 0
 
     for mode in modes:
         for tracker_name in trackers:
@@ -775,6 +781,10 @@ def run_video_ablation_on_test(
             if resume and telemetry_file.is_file() and data_dir.is_dir() and any(data_dir.glob("*.txt")):
                 telemetry = json.loads(telemetry_file.read_text(encoding="utf-8"))
             else:
+                if cooldown_seconds > 0.0 and executed_runs > 0:
+                    log.info("Cooldown sleep %.1fs before %s", float(cooldown_seconds), run_name)
+                    time.sleep(float(cooldown_seconds))
+                t_run = time.perf_counter()
                 telemetry = run_adaptive_roi_on_sequences(
                     sequences,
                     search_detector=search_detector,
@@ -792,6 +802,16 @@ def run_video_ablation_on_test(
                     ),
                     output_dir=data_dir,
                     frame_loader=frame_loader,
+                )
+                executed_runs += 1
+                log.info(
+                    "Finished %s in %.1fs | e2e_fps=%.2f | mean=%.2fms | p95=%.2fms | track=%.1f%%",
+                    run_name,
+                    time.perf_counter() - t_run,
+                    float(telemetry["e2e_fps"]),
+                    float(telemetry["e2e_mean_ms"]),
+                    float(telemetry["e2e_p95_ms"]),
+                    float(telemetry["pct_track_frames"]),
                 )
                 telemetry_file.parent.mkdir(parents=True, exist_ok=True)
                 telemetry_file.write_text(json.dumps(telemetry, indent=2), encoding="utf-8")
@@ -849,6 +869,7 @@ def run_video_ablation_on_test(
         "seed_conf": float(seed_conf),
         "roi_crop_size": int(roi_crop_size),
         "max_lost_frames": int(max_lost_frames),
+        "cooldown_seconds": float(cooldown_seconds),
         "tracker_configs": tracker_configs,
         **({"tracker_configs_640": tracker_configs_640} if tracker_configs_640 is not None else {}),
         "modes": list(modes),

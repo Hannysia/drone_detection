@@ -60,6 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--det-conf", type=float, default=0.10)
     parser.add_argument("--seed-conf", type=float, default=0.25)
     parser.add_argument("--roi-crop-size", type=int, default=640)
+    parser.add_argument("--cooldown-seconds", type=float, default=0.0)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--skip-prepare-gt", action="store_true")
     return parser
@@ -74,6 +75,8 @@ def _parse_and_validate_args(argv: list[str] | None = None) -> argparse.Namespac
         parser.error("--det-conf and --seed-conf must be in (0, 1]")
     if any(v < 0 for v in args.lost_frames_grid):
         parser.error("--lost-frames-grid must contain non-negative integers")
+    if args.cooldown_seconds < 0.0:
+        parser.error("--cooldown-seconds must be non-negative")
     return args
 
 
@@ -208,6 +211,7 @@ def main(argv: list[str] | None = None) -> int:
                 seed_conf=args.seed_conf,
                 roi_crop_size=args.roi_crop_size,
                 resume=args.resume,
+                cooldown_seconds=args.cooldown_seconds,
                 metadata_extra={
                     "model_1280": str(model_1280),
                     "model_640": str(model_640),
