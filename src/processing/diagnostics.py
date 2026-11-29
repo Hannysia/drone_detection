@@ -77,13 +77,16 @@ def letterbox_image(
         raise ValueError(f"imgsz must be a positive multiple of 32, got {imgsz}")
 
     h, w = img_rgb.shape[:2]
+    if h == imgsz and w == imgsz:
+        return np.ascontiguousarray(img_rgb), (0, imgsz, 0, imgsz)
+
     scale = min(imgsz / h, imgsz / w)
     new_w = int(round(w * scale))
     new_h = int(round(h * scale))
     resized = (
         cv2.resize(img_rgb, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
         if (w, h) != (new_w, new_h)
-        else img_rgb.copy()
+        else img_rgb
     )
 
     dw = imgsz - new_w
@@ -92,6 +95,9 @@ def letterbox_image(
     right = dw - left
     top = dh // 2
     bottom = dh - top
+
+    if top == 0 and bottom == 0 and left == 0 and right == 0:
+        return np.ascontiguousarray(resized), (0, new_h, 0, new_w)
 
     padded = cv2.copyMakeBorder(
         resized,

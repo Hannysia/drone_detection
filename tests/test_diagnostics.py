@@ -92,6 +92,31 @@ def test_preprocess_image_tensor_uses_1280_letterbox_and_fails_on_unreadable(tmp
     assert crop_box == (320, 960, 0, 1280)
 
 
+
+
+def test_letterbox_image_exact_square_fast_path_and_zero_copy_borders():
+    exact = np.arange(64 * 64 * 3, dtype=np.uint8).reshape(64, 64, 3)
+    out_exact, box_exact = letterbox_image(exact, imgsz=64)
+    assert out_exact is exact
+    assert box_exact == (0, 64, 0, 64)
+    assert out_exact.flags["C_CONTIGUOUS"] is True
+
+    canvas = np.arange(128 * 128 * 3, dtype=np.uint8).reshape(128, 128, 3)
+    roi_slice = canvas[10:74, 20:84]
+    assert roi_slice.flags["C_CONTIGUOUS"] is False
+    out_roi, box_roi = letterbox_image(roi_slice, imgsz=64)
+    assert box_roi == (0, 64, 0, 64)
+    assert out_roi.flags["C_CONTIGUOUS"] is True
+    assert np.array_equal(out_roi, roi_slice)
+
+    wide = np.full((32, 64, 3), 200, dtype=np.uint8)
+    out_wide, box_wide = letterbox_image(wide, imgsz=64)
+    assert out_wide is not wide
+    assert box_wide == (16, 48, 0, 64)
+    assert tuple(out_wide[0, 0]) == (114, 114, 114)
+    assert tuple(out_wide[20, 10]) == (200, 200, 200)
+
+
 def test_plot_false_positive_inline_uses_unpadded_1280_eigencam(tmp_path, monkeypatch):
     img_path = tmp_path / "neg.jpg"
     assert cv2.imwrite(str(img_path), np.zeros((100, 200, 3), dtype=np.uint8))
