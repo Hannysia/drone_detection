@@ -150,6 +150,7 @@ def load_demo_defaults(metadata_path: Path | None = None) -> dict[str, object]:
     """Loads calibrated tracker and ROI hysteresis defaults with fallback values."""
     defaults: dict[str, object] = {
         "tracker_configs": {k: dict(v) for k, v in DEFAULT_DEMO_TRACKER_CONFIGS.items()},
+        "tracker_configs_640": {k: dict(v) for k, v in DEFAULT_DEMO_TRACKER_CONFIGS.items()},
         "max_lost_frames": 4,
         "det_conf": 0.10,
         "seed_conf": 0.25,
@@ -165,6 +166,13 @@ def load_demo_defaults(metadata_path: Path | None = None) -> dict[str, object]:
             if isinstance(cfg, dict):
                 merged[str(name)] = dict(cfg)
         defaults["tracker_configs"] = merged
+        defaults["tracker_configs_640"] = {k: dict(v) for k, v in merged.items()}
+    if isinstance(raw.get("tracker_configs_640"), dict):
+        merged_640 = dict(defaults["tracker_configs_640"])
+        for name, cfg in raw["tracker_configs_640"].items():
+            if isinstance(cfg, dict):
+                merged_640[str(name)] = dict(cfg)
+        defaults["tracker_configs_640"] = merged_640
     for key in ("max_lost_frames", "roi_crop_size"):
         if key in raw:
             defaults[key] = int(raw[key])

@@ -150,8 +150,9 @@ def run_demo_inference(
         raise gr.Error(f"Failed to load OpenVINO INT8 models: {exc}") from exc
 
     defaults = load_demo_defaults(DEFAULT_METADATA_PATH)
-    tracker_configs = defaults["tracker_configs"]
-    tracker_cfg = tracker_configs.get(str(tracker_name).lower())
+    tracker_key = str(tracker_name).lower()
+    cfg_group = "tracker_configs" if mode == "full_1280" else "tracker_configs_640"
+    tracker_cfg = (defaults.get(cfg_group) or {}).get(tracker_key) or defaults["tracker_configs"].get(tracker_key)
     frame_limit = int(max_frames) if int(max_frames) > 0 else None
 
     def _on_progress(done: int, total: int) -> None:

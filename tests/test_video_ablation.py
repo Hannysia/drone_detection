@@ -298,3 +298,140 @@ def test_prepare_curated_mot_ground_truth_skips_download_when_present(tmp_path, 
 
     dl_mock.assert_not_called()
     compile_mock.assert_called_once()
+
+
+def test_calibrate_roi640_tracks_separate_configs_and_picks_bytetrack_hysteresis(tmp_path, monkeypatch):
+    sequences = _write_fake_sequence_bundle(tmp_path, "val", "quad_001", n_frames=3)
+    mot_dir = tmp_path / "mot_dataset"
+    ablation_dir = tmp_path / "video_ablation"
+
+    def fake_run_trackeval(split_name, trackers_to_eval, dataset_base_dir, trackers_out_dir):
+        for name in trackers_to_eval:
+            if name == "va_val_bytetrack_run_0":
+                hota = 78.0
+            elif name == "va_val_roi640_bytetrack_run_1":
+                hota = 80.0
+            elif "_bytetrack_" in name and name.endswith("_lost7"):
+                hota = 82.0
+            elif "_ocsort_" in name and name.endswith("_lost3"):
+                hota = 65.0
+            elif "_bytetrack_" in name and "_lost" in name:
+                hota = 70.0
+            else:
+                hota = 55.0
+            _write_summary(
+                Path(trackers_out_dir) / f"drone-{split_name}" / name,
+                hota=hota,
+                idf1=hota + 1.0,
+                mota=hota - 1.0,
+            )
+
+    monkeypatch.setattr(video_ablation, "run_trackeval", fake_run_trackeval)
+    det_1280 = _FixedBoxDetector()
+    det_640 = _FixedBoxDetector()
+
+    res = video_ablation.calibrate_trackers_and_roi_on_val(
+        sequences,
+        det_1280,
+        det_640,
+        mot_dir,
+        ablation_dir,
+        bytetrack_grid={"track_thresh": [0.7, 0.5], "track_buffer": [15], "match_thresh": [0.9]},
+        ocsort_grid={"det_thresh": [0.6], "max_age": [15], "iou_threshold": [0.2]},
+        roi_bytetrack_grid={"track_thresh": [0.25, 0.35], "track_buffer": [15], "match_thresh": [0.8]},
+        roi_ocsort_grid={"det_thresh": [0.35], "max_age": [15], "iou_threshold": [0.3]},
+        lost_frames_candidates=(3, 7),
+        roi_calibration_modes=("roi_static", "roi_kalman"),
+    )
+
+    assert (ablation_dir / "detections_cache" / "val_roi640" / "quad_001.txt").is_file()
+    assert res["best_tracker_configs"]["bytetrack"]["track_thresh"] == 0.7
+    assert res["best_tracker_configs_640"]["bytetrack"]["track_thresh"] == 0.35
+    assert res["best_max_lost_frames"] == 7
+    assert res["val_roi_grid_csv"].is_file()
+    assert set(res["val_roi_df"]["mode"]) == {"roi_static", "roi_kalman"}
+    assert res["val_roi_df"]["config_json"].str.contains("0.35").any()
+
+
+def test_run_video_ablation_on_test_routes_1280_and_640_tracker_configs(tmp_path, monkeypatch):
+    sequences = _write_fake_sequence_bundle(tmp_path, "test", "quad_002", n_frames=3)
+    mot_dir = tmp_path / "mot_dataset"
+    ablation_dir = tmp_path / "video_ablation"
+    captured = {}
+
+    def fake_run_roi(seqs, *, search_detector, track_detector, config, output_dir, frame_loader):
+        captured[config.mode] = dict(config.tracker_config)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "quad_002.txt").write_text("1,1,400.00,300.00,20.00,20.00,0.90,-1,-1,-1\n", encoding="utf-8")
+        return {
+            "e2e_fps": 20.0,
+            "e2e_mean_ms": 50.0,
+            "e2e_p50_ms": 48.0,
+            "e2e_p95_ms": 60.0,
+            "total_frames": 3,
+            "search_frames": 3 if config.mode == "full_1280" else 1,
+            "track_frames": 0 if config.mode == "full_1280" else 2,
+            "pct_track_frames": 0.0 if config.mode == "full_1280" else 66.7,
+            "search_to_track_transitions": 0,
+            "track_to_search_transitions": 0,
+            "search_transitions": 0,
+        }
+
+    def fake_run_trackeval(split_name, trackers_to_eval, dataset_base_dir, trackers_out_dir):
+        for name in trackers_to_eval:
+            _write_summary(Path(trackers_out_dir) / f"drone-{split_name}" / name, hota=68.0, idf1=70.0, mota=66.0)
+
+    monkeypatch.setattr(video_ablation, "run_adaptive_roi_on_sequences", fake_run_roi)
+    monkeypatch.setattr(video_ablation, "run_trackeval", fake_run_trackeval)
+
+    cfgs_1280 = {"bytetrack": {"track_thresh": 0.7, "track_buffer": 15, "match_thresh": 0.9}}
+    cfgs_640 = {"bytetrack": {"track_thresh": 0.35, "track_buffer": 30, "match_thresh": 0.8}}
+    res = video_ablation.run_video_ablation_on_test(
+        sequences,
+        _FixedBoxDetector(),
+        _FixedBoxDetector(),
+        mot_dir,
+        ablation_dir,
+        tracker_configs=cfgs_1280,
+        tracker_configs_640=cfgs_640,
+        max_lost_frames=7,
+        modes=("full_1280", "roi_static"),
+        trackers=("bytetrack",),
+    )
+
+    assert captured["full_1280"]["track_thresh"] == 0.7
+    assert captured["roi_static"]["track_thresh"] == 0.35
+    assert res["metadata"]["tracker_configs_640"]["bytetrack"]["track_thresh"] == 0.35
+
+
+def test_video_ablation_cli_forwards_tracker_configs_640_on_test(tmp_path, monkeypatch):
+    cli = _load_cli_module()
+    monkeypatch.setenv("LOCAL_BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(cli, "build_openvino_detector_pair", lambda *a, **k: (Mock(), Mock()))
+    monkeypatch.setattr(cli, "load_curated_ablation_sequences", lambda *a, **k: {"seq": []})
+
+    ablation_dir = tmp_path / "working" / "video_ablation"
+    reports_dir = ablation_dir / "reports"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    (reports_dir / "video_ablation_metadata.json").write_text(
+        json.dumps({
+            "tracker_configs": {"bytetrack": {"track_thresh": 0.7}},
+            "tracker_configs_640": {"bytetrack": {"track_thresh": 0.35}},
+            "max_lost_frames": 7,
+        }),
+        encoding="utf-8",
+    )
+
+    captured = {}
+
+    def fake_test_ablation(*args, **kwargs):
+        captured.update(kwargs)
+        return {"results_df": pd.DataFrame(), "csv_path": reports_dir / "test.csv"}
+
+    monkeypatch.setattr(cli, "run_video_ablation_on_test", fake_test_ablation)
+    exit_code = cli.main(["--stage", "test", "--skip-prepare-gt", "--no-source-check"])
+
+    assert exit_code == 0
+    assert captured["tracker_configs"]["bytetrack"]["track_thresh"] == 0.7
+    assert captured["tracker_configs_640"]["bytetrack"]["track_thresh"] == 0.35
+    assert captured["max_lost_frames"] == 7

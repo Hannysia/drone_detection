@@ -21,6 +21,8 @@ from src.processing.adaptive_roi import (
     DetectorLike,
     OpenVINOYOLODetector,
     _read_sequence_frame,
+    compute_roi_crop_window,
+    map_crop_detections_to_global,
     run_adaptive_roi_on_sequences,
 )
 from src.processing.evaluation import (
@@ -36,7 +38,8 @@ log = logging.getLogger(__name__)
 
 ABLATION_MODES: tuple[str, ...] = ("full_1280", "resize_640", "roi_static", "roi_kalman")
 ABLATION_TRACKERS: tuple[str, ...] = ("bytetrack", "ocsort")
-DEFAULT_VAL_LOST_FRAMES: tuple[int, ...] = (3, 4, 5)
+DEFAULT_VAL_LOST_FRAMES: tuple[int, ...] = (3, 5, 7, 10)
+DEFAULT_ROI_CALIBRATION_MODES: tuple[str, ...] = ("roi_static", "roi_kalman")
 
 DEFAULT_BYTETRACK_GRID: dict[str, list[float | int]] = {
     "track_thresh": [0.3, 0.4, 0.5, 0.6, 0.7],
@@ -49,6 +52,33 @@ DEFAULT_OCSORT_GRID: dict[str, list[float | int]] = {
     "max_age": [15, 30, 45, 60],
     "iou_threshold": [0.2, 0.3, 0.4, 0.5],
 }
+
+DEFAULT_ROI_BYTETRACK_GRID: dict[str, list[float | int]] = {
+    "track_thresh": [0.25, 0.35, 0.45, 0.55],
+    "track_buffer": [15, 30, 45],
+    "match_thresh": [0.7, 0.8, 0.9],
+}
+
+DEFAULT_ROI_OCSORT_GRID: dict[str, list[float | int]] = {
+    "det_thresh": [0.25, 0.35, 0.45, 0.55],
+    "max_age": [15, 30, 45],
+    "iou_threshold": [0.2, 0.3, 0.4],
+}
+
+
+def resolve_tracker_config_for_mode(
+    mode: str,
+    tracker_name: str,
+    tracker_configs: dict[str, dict[str, float | int]],
+    tracker_configs_640: dict[str, dict[str, float | int]] | None = None,
+) -> dict[str, float | int]:
+    """Selects calibrated tracker parameters matching the detector scale of the mode."""
+    name = str(tracker_name).lower()
+    if mode != "full_1280" and tracker_configs_640 and name in tracker_configs_640:
+        return dict(tracker_configs_640[name])
+    if name in tracker_configs:
+        return dict(tracker_configs[name])
+    raise KeyError(f"Missing calibrated tracker config for {tracker_name!r}")
 
 
 def _grid_combinations(param_grid: dict[str, list[float | int]]) -> list[dict[str, float | int]]:
@@ -193,6 +223,33 @@ def prepare_curated_mot_ground_truth(
     )
 
 
+def _append_det_rows(rows: list[list[float]], mot_frame: int, preds: np.ndarray) -> None:
+    for det in preds:
+        x1, y1, x2, y2, score, cls_id = det[:6]
+        rows.append([
+            mot_frame,
+            -1,
+            float(x1),
+            float(y1),
+            float(x2 - x1),
+            float(y2 - y1),
+            float(score),
+            int(round(float(cls_id))),
+            -1,
+        ])
+
+
+def _write_mot_detection_rows(out_file: Path, rows: list[list[float]]) -> None:
+    if rows:
+        np.savetxt(
+            out_file,
+            np.asarray(rows, dtype=np.float64),
+            fmt="%d,%d,%.2f,%.2f,%.2f,%.2f,%.4f,%d,%d",
+        )
+    else:
+        out_file.write_text("", encoding="utf-8")
+
+
 def collect_openvino_detections_cache(
     sequences: dict[str, list[dict[str, object]]],
     detector: DetectorLike,
@@ -215,17 +272,60 @@ def collect_openvino_detections_cache(
             bgr = frame_loader(frame_spec)
             mot_frame = int(frame_spec.get("mot_frame", idx))
             preds = detector.predict(bgr, conf_thres=float(conf_thres))
-            for det in preds:
-                x1, y1, x2, y2, score, cls_id = det[:6]
-                rows.append([mot_frame, -1, float(x1), float(y1), float(x2 - x1), float(y2 - y1), float(score), int(round(float(cls_id))), -1])
-        if rows:
-            np.savetxt(
-                out_file,
-                np.asarray(rows, dtype=np.float64),
-                fmt="%d,%d,%.2f,%.2f,%.2f,%.2f,%.4f,%d,%d",
-            )
-        else:
-            out_file.write_text("", encoding="utf-8")
+            _append_det_rows(rows, mot_frame, preds)
+        _write_mot_detection_rows(out_file, rows)
+    return cache_dir
+
+
+def collect_openvino_roi_detections_cache(
+    sequences: dict[str, list[dict[str, object]]],
+    track_detector: DetectorLike,
+    gt_split_dir: Path,
+    cache_dir: Path,
+    *,
+    search_cache_dir: Path | None = None,
+    roi_crop_size: int = 640,
+    conf_thres: float = 0.10,
+    resume: bool = False,
+    frame_loader: Callable[[dict[str, object]], np.ndarray] = _read_sequence_frame,
+) -> Path:
+    """Caches 640x640 ROI crop detections around GT centers for fast ROI tracker calibration."""
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    gt_split_dir = Path(gt_split_dir)
+
+    for seq_name in sorted(sequences):
+        out_file = cache_dir / f"{seq_name}.txt"
+        if resume and out_file.is_file():
+            continue
+        gt_by_frame = _load_mot_boxes_by_frame(gt_split_dir / seq_name / "gt" / "gt.txt", is_gt=True)
+        search_by_frame = (
+            _load_mot_boxes_by_frame(Path(search_cache_dir) / f"{seq_name}.txt", is_gt=False)
+            if search_cache_dir is not None
+            else {}
+        )
+        last_center: tuple[float, float] | None = None
+        rows: list[list[float]] = []
+        for idx, frame_spec in enumerate(sequences[seq_name], start=1):
+            mot_frame = int(frame_spec.get("mot_frame", idx))
+            gts = gt_by_frame.get(mot_frame, [])
+            if gts:
+                target_gt = max(gts, key=lambda b: max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1]))
+                last_center = (0.5 * (target_gt[0] + target_gt[2]), 0.5 * (target_gt[1] + target_gt[3]))
+            elif last_center is None and mot_frame in search_by_frame:
+                for x1, y1, x2, y2, score in search_by_frame[mot_frame]:
+                    rows.append([mot_frame, -1, float(x1), float(y1), float(x2 - x1), float(y2 - y1), float(score), 0, -1])
+                continue
+
+            bgr = frame_loader(frame_spec)
+            frame_h, frame_w = bgr.shape[:2]
+            center = last_center if last_center is not None else (0.5 * frame_w, 0.5 * frame_h)
+            crop_box = compute_roi_crop_window(center, (frame_w, frame_h), int(roi_crop_size))
+            x0, y0, x1, y1 = crop_box
+            preds_crop = track_detector.predict(bgr[y0:y1, x0:x1], conf_thres=float(conf_thres))
+            preds_global = map_crop_detections_to_global(preds_crop, crop_box)
+            _append_det_rows(rows, mot_frame, preds_global)
+        _write_mot_detection_rows(out_file, rows)
     return cache_dir
 
 
@@ -331,63 +431,35 @@ def _extract_trackeval_fields(summary: dict | None) -> dict[str, float]:
     }
 
 
-def calibrate_trackers_and_roi_on_val(
-    sequences: dict[str, list[dict[str, object]]],
-    search_detector: DetectorLike,
-    track_detector: DetectorLike,
-    mot_dataset_dir: Path,
-    ablation_dir: Path,
+def _run_cached_tracker_grid(
     *,
-    trackers: tuple[str, ...] = ABLATION_TRACKERS,
-    bytetrack_grid: dict[str, list[float | int]] | None = None,
-    ocsort_grid: dict[str, list[float | int]] | None = None,
-    lost_frames_candidates: tuple[int, ...] = DEFAULT_VAL_LOST_FRAMES,
-    fps: int = 30,
-    det_conf: float = 0.10,
-    seed_conf: float = 0.25,
-    roi_crop_size: int = 640,
-    resume: bool = False,
-    frame_loader: Callable[[dict[str, object]], np.ndarray] = _read_sequence_frame,
-) -> dict[str, object]:
-    """Calibrates ByteTrack/OC-SORT grids on cached 1280 detections and ROI hysteresis on val."""
-    ablation_dir = Path(ablation_dir)
-    mot_dataset_dir = Path(mot_dataset_dir)
-    trackers_out_dir = ablation_dir / "trackers"
-    reports_dir = ablation_dir / "reports"
-    reports_dir.mkdir(parents=True, exist_ok=True)
-    cache_dir = ablation_dir / "detections_cache" / "val"
-
-    collect_openvino_detections_cache(
-        sequences,
-        search_detector,
-        cache_dir,
-        conf_thres=det_conf,
-        resume=resume,
-        frame_loader=frame_loader,
-    )
-
-    grids = {
-        "bytetrack": _grid_combinations(bytetrack_grid or DEFAULT_BYTETRACK_GRID),
-        "ocsort": _grid_combinations(ocsort_grid or DEFAULT_OCSORT_GRID),
-    }
-
+    split_name: str,
+    cache_dir: Path,
+    mot_dataset_dir: Path,
+    trackers_out_dir: Path,
+    trackers: tuple[str, ...],
+    grids: dict[str, list[dict[str, float | int]]],
+    run_prefix: str,
+    resume: bool,
+    top_k: int = 1,
+) -> tuple[pd.DataFrame, dict[str, dict[str, float | int]], dict[str, list[dict[str, float | int]]]]:
     grid_specs: list[tuple[str, str, dict[str, float | int]]] = []
     for tracker_name in trackers:
         for idx, cfg in enumerate(grids[tracker_name]):
-            grid_specs.append((tracker_name, f"va_val_{tracker_name}_run_{idx}", cfg))
+            grid_specs.append((tracker_name, f"{run_prefix}_{tracker_name}_run_{idx}", cfg))
 
     pending_eval_runs: list[str] = []
     tracker_timings: dict[str, dict[str, float]] = {}
     for tracker_name, run_name, cfg in grid_specs:
-        summary_file = trackers_out_dir / "drone-val" / run_name / "pedestrian_summary.txt"
-        data_dir = trackers_out_dir / "drone-val" / run_name / "data"
-        telemetry_file = trackers_out_dir / "drone-val" / run_name / "tracker_timing.json"
+        summary_file = trackers_out_dir / f"drone-{split_name}" / run_name / "pedestrian_summary.txt"
+        data_dir = trackers_out_dir / f"drone-{split_name}" / run_name / "data"
+        telemetry_file = trackers_out_dir / f"drone-{split_name}" / run_name / "tracker_timing.json"
         if resume and summary_file.is_file() and telemetry_file.is_file():
             tracker_timings[run_name] = json.loads(telemetry_file.read_text(encoding="utf-8"))
             continue
         if not (resume and data_dir.is_dir() and any(data_dir.glob("*.txt"))):
             timing = run_tracking_pipeline(
-                split_name="val",
+                split_name=split_name,
                 tracker_name=tracker_name,
                 tracker_config=cfg,
                 run_dir_name=run_name,
@@ -408,13 +480,12 @@ def calibrate_trackers_and_roi_on_val(
             pending_eval_runs.append(run_name)
 
     if pending_eval_runs:
-        run_trackeval("val", pending_eval_runs, mot_dataset_dir, trackers_out_dir)
+        run_trackeval(split_name, pending_eval_runs, mot_dataset_dir, trackers_out_dir)
 
     grid_rows: list[dict[str, object]] = []
-    best_configs: dict[str, dict[str, float | int]] = {}
     for tracker_name, run_name, cfg in grid_specs:
         summary = parse_trackeval_summary(
-            trackers_out_dir / "drone-val" / run_name / "pedestrian_summary.txt"
+            trackers_out_dir / f"drone-{split_name}" / run_name / "pedestrian_summary.txt"
         )
         timing = tracker_timings.get(run_name, {})
         grid_rows.append({
@@ -427,59 +498,164 @@ def calibrate_trackers_and_roi_on_val(
             **_extract_trackeval_fields(summary),
         })
 
-    val_grid_df = pd.DataFrame(grid_rows)
+    grid_df = pd.DataFrame(grid_rows)
+    best_configs: dict[str, dict[str, float | int]] = {}
+    top_configs: dict[str, list[dict[str, float | int]]] = {}
     for tracker_name in trackers:
-        sub = val_grid_df[val_grid_df["tracker"] == tracker_name].dropna(subset=["HOTA"])
+        sub = grid_df[grid_df["tracker"] == tracker_name].dropna(subset=["HOTA"])
         if sub.empty:
-            raise RuntimeError(f"No valid TrackEval val summary found for tracker={tracker_name!r}")
-        best_row = sub.sort_values(["HOTA", "IDF1"], ascending=[False, False]).iloc[0]
-        best_configs[tracker_name] = json.loads(str(best_row["config_json"]))
+            raise RuntimeError(f"No valid TrackEval {split_name} summary found for tracker={tracker_name!r}")
+        ranked = sub.sort_values(["HOTA", "IDF1"], ascending=[False, False])
+        best_configs[tracker_name] = json.loads(str(ranked.iloc[0]["config_json"]))
+        top_list: list[dict[str, float | int]] = []
+        seen: set[str] = set()
+        for raw_json in ranked["config_json"]:
+            key = str(raw_json)
+            if key not in seen:
+                seen.add(key)
+                top_list.append(json.loads(key))
+            if len(top_list) >= max(1, int(top_k)):
+                break
+        top_configs[tracker_name] = top_list
+    return grid_df, best_configs, top_configs
 
-    roi_runs: list[tuple[str, int, str]] = []
+
+def calibrate_trackers_and_roi_on_val(
+    sequences: dict[str, list[dict[str, object]]],
+    search_detector: DetectorLike,
+    track_detector: DetectorLike,
+    mot_dataset_dir: Path,
+    ablation_dir: Path,
+    *,
+    trackers: tuple[str, ...] = ABLATION_TRACKERS,
+    bytetrack_grid: dict[str, list[float | int]] | None = None,
+    ocsort_grid: dict[str, list[float | int]] | None = None,
+    roi_bytetrack_grid: dict[str, list[float | int]] | None = None,
+    roi_ocsort_grid: dict[str, list[float | int]] | None = None,
+    lost_frames_candidates: tuple[int, ...] = DEFAULT_VAL_LOST_FRAMES,
+    roi_calibration_modes: tuple[str, ...] = DEFAULT_ROI_CALIBRATION_MODES,
+    roi_live_top_k: int = 1,
+    fps: int = 30,
+    det_conf: float = 0.10,
+    seed_conf: float = 0.25,
+    roi_crop_size: int = 640,
+    resume: bool = False,
+    frame_loader: Callable[[dict[str, object]], np.ndarray] = _read_sequence_frame,
+) -> dict[str, object]:
+    """Calibrates 1280 and ROI 640 tracker configs on val and selects ROI hysteresis."""
+    ablation_dir = Path(ablation_dir)
+    mot_dataset_dir = Path(mot_dataset_dir)
+    trackers_out_dir = ablation_dir / "trackers"
+    reports_dir = ablation_dir / "reports"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = ablation_dir / "detections_cache" / "val"
+    roi_cache_dir = ablation_dir / "detections_cache" / "val_roi640"
+
+    collect_openvino_detections_cache(
+        sequences,
+        search_detector,
+        cache_dir,
+        conf_thres=det_conf,
+        resume=resume,
+        frame_loader=frame_loader,
+    )
+    collect_openvino_roi_detections_cache(
+        sequences,
+        track_detector,
+        mot_dataset_dir / "drone-val",
+        roi_cache_dir,
+        search_cache_dir=cache_dir,
+        roi_crop_size=int(roi_crop_size),
+        conf_thres=det_conf,
+        resume=resume,
+        frame_loader=frame_loader,
+    )
+
+    grids_1280 = {
+        "bytetrack": _grid_combinations(bytetrack_grid or DEFAULT_BYTETRACK_GRID),
+        "ocsort": _grid_combinations(ocsort_grid or DEFAULT_OCSORT_GRID),
+    }
+    grids_640 = {
+        "bytetrack": _grid_combinations(roi_bytetrack_grid or DEFAULT_ROI_BYTETRACK_GRID),
+        "ocsort": _grid_combinations(roi_ocsort_grid or DEFAULT_ROI_OCSORT_GRID),
+    }
+
+    val_grid_df, best_configs, _ = _run_cached_tracker_grid(
+        split_name="val",
+        cache_dir=cache_dir,
+        mot_dataset_dir=mot_dataset_dir,
+        trackers_out_dir=trackers_out_dir,
+        trackers=trackers,
+        grids=grids_1280,
+        run_prefix="va_val",
+        resume=resume,
+        top_k=1,
+    )
+    val_roi_grid_df, best_configs_640, top_configs_640 = _run_cached_tracker_grid(
+        split_name="val",
+        cache_dir=roi_cache_dir,
+        mot_dataset_dir=mot_dataset_dir,
+        trackers_out_dir=trackers_out_dir,
+        trackers=trackers,
+        grids=grids_640,
+        run_prefix="va_val_roi640",
+        resume=resume,
+        top_k=roi_live_top_k,
+    )
+
+    roi_modes = tuple(dict.fromkeys(roi_calibration_modes))
+    if not roi_modes or any(m not in ("roi_static", "roi_kalman") for m in roi_modes):
+        raise ValueError(f"Unsupported roi_calibration_modes={roi_modes}")
+
+    roi_runs: list[tuple[str, str, int, dict[str, float | int], str]] = []
     roi_telemetries: dict[str, dict[str, object]] = {}
     pending_roi_eval: list[str] = []
-    for tracker_name in trackers:
-        for max_lost in lost_frames_candidates:
-            run_name = f"va_val_roi_kalman_{tracker_name}_lost{int(max_lost)}"
-            roi_runs.append((tracker_name, int(max_lost), run_name))
-            run_dir = trackers_out_dir / "drone-val" / run_name
-            data_dir = run_dir / "data"
-            telemetry_file = run_dir / "run_telemetry.json"
-            summary_file = run_dir / "pedestrian_summary.txt"
+    for mode in roi_modes:
+        for tracker_name in trackers:
+            candidates = top_configs_640[tracker_name]
+            for cfg_idx, cfg in enumerate(candidates):
+                cfg_suffix = "" if len(candidates) == 1 else f"_cfg{cfg_idx}"
+                for max_lost in lost_frames_candidates:
+                    run_name = f"va_val_{mode}_{tracker_name}{cfg_suffix}_lost{int(max_lost)}"
+                    roi_runs.append((mode, tracker_name, int(max_lost), cfg, run_name))
+                    run_dir = trackers_out_dir / "drone-val" / run_name
+                    data_dir = run_dir / "data"
+                    telemetry_file = run_dir / "run_telemetry.json"
+                    summary_file = run_dir / "pedestrian_summary.txt"
 
-            if resume and telemetry_file.is_file() and data_dir.is_dir() and any(data_dir.glob("*.txt")):
-                telemetry = json.loads(telemetry_file.read_text(encoding="utf-8"))
-            else:
-                telemetry = run_adaptive_roi_on_sequences(
-                    sequences,
-                    search_detector=search_detector,
-                    track_detector=track_detector,
-                    config=AdaptiveROIConfig(
-                        mode="roi_kalman",
-                        tracker_name=tracker_name,
-                        tracker_config=best_configs[tracker_name],
-                        fps=int(fps),
-                        roi_crop_size=int(roi_crop_size),
-                        search_conf=float(det_conf),
-                        track_conf=float(det_conf),
-                        seed_conf=float(seed_conf),
-                        max_lost_frames=int(max_lost),
-                    ),
-                    output_dir=data_dir,
-                    frame_loader=frame_loader,
-                )
-                telemetry_file.parent.mkdir(parents=True, exist_ok=True)
-                telemetry_file.write_text(json.dumps(telemetry, indent=2), encoding="utf-8")
-            roi_telemetries[run_name] = telemetry
-            if not (resume and summary_file.is_file()):
-                pending_roi_eval.append(run_name)
+                    if resume and telemetry_file.is_file() and data_dir.is_dir() and any(data_dir.glob("*.txt")):
+                        telemetry = json.loads(telemetry_file.read_text(encoding="utf-8"))
+                    else:
+                        telemetry = run_adaptive_roi_on_sequences(
+                            sequences,
+                            search_detector=search_detector,
+                            track_detector=track_detector,
+                            config=AdaptiveROIConfig(
+                                mode=mode,
+                                tracker_name=tracker_name,
+                                tracker_config=cfg,
+                                fps=int(fps),
+                                roi_crop_size=int(roi_crop_size),
+                                search_conf=float(det_conf),
+                                track_conf=float(det_conf),
+                                seed_conf=float(seed_conf),
+                                max_lost_frames=int(max_lost),
+                            ),
+                            output_dir=data_dir,
+                            frame_loader=frame_loader,
+                        )
+                        telemetry_file.parent.mkdir(parents=True, exist_ok=True)
+                        telemetry_file.write_text(json.dumps(telemetry, indent=2), encoding="utf-8")
+                    roi_telemetries[run_name] = telemetry
+                    if not (resume and summary_file.is_file()):
+                        pending_roi_eval.append(run_name)
 
     if pending_roi_eval:
         run_trackeval("val", pending_roi_eval, mot_dataset_dir, trackers_out_dir)
 
     seq_names = list(sequences.keys())
     roi_rows: list[dict[str, object]] = []
-    for tracker_name, max_lost, run_name in roi_runs:
+    for mode, tracker_name, max_lost, cfg, run_name in roi_runs:
         run_dir = trackers_out_dir / "drone-val" / run_name
         summary = parse_trackeval_summary(run_dir / "pedestrian_summary.txt")
         small_metrics = compute_track_small_recall(
@@ -490,7 +666,9 @@ def calibrate_trackers_and_roi_on_val(
         tel = roi_telemetries[run_name]
         roi_rows.append({
             "run_name": run_name,
+            "mode": mode,
             "tracker": tracker_name,
+            "config_json": json.dumps(cfg, sort_keys=True),
             "max_lost_frames": max_lost,
             "e2e_fps": float(tel["e2e_fps"]),
             "e2e_mean_ms": float(tel["e2e_mean_ms"]),
@@ -503,24 +681,45 @@ def calibrate_trackers_and_roi_on_val(
         })
 
     val_roi_df = pd.DataFrame(roi_rows)
+    for tracker_name in trackers:
+        sub_t = val_roi_df[val_roi_df["tracker"] == tracker_name].dropna(subset=["HOTA"])
+        if not sub_t.empty:
+            best_cfg_row = (
+                sub_t.groupby("config_json", as_index=False)[["HOTA", "e2e_fps"]]
+                .mean()
+                .sort_values(["HOTA", "e2e_fps"], ascending=[False, False])
+                .iloc[0]
+            )
+            best_configs_640[tracker_name] = json.loads(str(best_cfg_row["config_json"]))
+
+    hysteresis_df = val_roi_df.dropna(subset=["HOTA"])
+    if "bytetrack" in set(hysteresis_df["tracker"]):
+        hysteresis_df = hysteresis_df[hysteresis_df["tracker"] == "bytetrack"]
+    if hysteresis_df.empty:
+        raise RuntimeError("No valid TrackEval val ROI summary found for hysteresis selection")
     grouped_lost = (
-        val_roi_df.groupby("max_lost_frames", as_index=False)[["HOTA", "e2e_fps"]]
+        hysteresis_df.groupby("max_lost_frames", as_index=False)[["HOTA", "e2e_fps"]]
         .mean()
         .sort_values(["HOTA", "e2e_fps"], ascending=[False, False])
     )
     best_max_lost_frames = int(grouped_lost.iloc[0]["max_lost_frames"])
 
     val_grid_csv = reports_dir / "val_tracker_grid.csv"
+    val_roi_grid_csv = reports_dir / "val_roi640_tracker_grid.csv"
     val_roi_csv = reports_dir / "val_roi_calibration.csv"
     val_grid_df.to_csv(val_grid_csv, index=False)
+    val_roi_grid_df.to_csv(val_roi_grid_csv, index=False)
     val_roi_df.to_csv(val_roi_csv, index=False)
 
     return {
         "best_tracker_configs": best_configs,
+        "best_tracker_configs_640": best_configs_640,
         "best_max_lost_frames": best_max_lost_frames,
         "val_grid_df": val_grid_df,
+        "val_roi_grid_df": val_roi_grid_df,
         "val_roi_df": val_roi_df,
         "val_grid_csv": val_grid_csv,
+        "val_roi_grid_csv": val_roi_grid_csv,
         "val_roi_csv": val_roi_csv,
     }
 
@@ -533,6 +732,7 @@ def run_video_ablation_on_test(
     ablation_dir: Path,
     *,
     tracker_configs: dict[str, dict[str, float | int]],
+    tracker_configs_640: dict[str, dict[str, float | int]] | None = None,
     max_lost_frames: int = 4,
     modes: tuple[str, ...] = ABLATION_MODES,
     trackers: tuple[str, ...] = ABLATION_TRACKERS,
@@ -559,8 +759,12 @@ def run_video_ablation_on_test(
 
     for mode in modes:
         for tracker_name in trackers:
-            if tracker_name not in tracker_configs:
-                raise KeyError(f"Missing calibrated tracker config for {tracker_name!r}")
+            resolved_cfg = resolve_tracker_config_for_mode(
+                mode,
+                tracker_name,
+                tracker_configs,
+                tracker_configs_640,
+            )
             run_name = f"va_{eval_split}_{mode}_{tracker_name}"
             run_specs.append((mode, tracker_name, run_name))
             run_dir = trackers_out_dir / split_folder / run_name
@@ -578,7 +782,7 @@ def run_video_ablation_on_test(
                     config=AdaptiveROIConfig(
                         mode=mode,
                         tracker_name=tracker_name,
-                        tracker_config=tracker_configs[tracker_name],
+                        tracker_config=resolved_cfg,
                         fps=int(fps),
                         roi_crop_size=int(roi_crop_size),
                         search_conf=float(det_conf),
@@ -646,6 +850,7 @@ def run_video_ablation_on_test(
         "roi_crop_size": int(roi_crop_size),
         "max_lost_frames": int(max_lost_frames),
         "tracker_configs": tracker_configs,
+        **({"tracker_configs_640": tracker_configs_640} if tracker_configs_640 is not None else {}),
         "modes": list(modes),
         "trackers": list(trackers),
         "num_sequences": len(seq_names),

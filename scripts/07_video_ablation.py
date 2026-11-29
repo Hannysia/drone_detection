@@ -11,6 +11,7 @@ from src.config import MANIFESTS_DIR
 from src.processing.video_ablation import (
     ABLATION_MODES,
     ABLATION_TRACKERS,
+    DEFAULT_ROI_CALIBRATION_MODES,
     DEFAULT_VAL_LOST_FRAMES,
     build_openvino_detector_pair,
     calibrate_trackers_and_roi_on_val,
@@ -37,6 +38,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--modes", nargs="+", choices=ABLATION_MODES, default=list(ABLATION_MODES))
     parser.add_argument("--trackers", nargs="+", choices=ABLATION_TRACKERS, default=list(ABLATION_TRACKERS))
     parser.add_argument("--lost-frames-grid", nargs="+", type=int, default=list(DEFAULT_VAL_LOST_FRAMES))
+    parser.add_argument(
+        "--roi-calibration-modes",
+        nargs="+",
+        choices=("roi_static", "roi_kalman"),
+        default=list(DEFAULT_ROI_CALIBRATION_MODES),
+    )
+    parser.add_argument("--roi-live-top-k", type=int, default=1)
     parser.add_argument("--model-1280", type=Path, default=None)
     parser.add_argument("--model-640", type=Path, default=None)
     parser.add_argument("--quantization-dir", type=Path, default=None)
@@ -60,8 +68,8 @@ def build_parser() -> argparse.ArgumentParser:
 def _parse_and_validate_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.fps <= 0 or args.roi_crop_size <= 0:
-        parser.error("--fps and --roi-crop-size must be positive")
+    if args.fps <= 0 or args.roi_crop_size <= 0 or args.roi_live_top_k <= 0:
+        parser.error("--fps, --roi-crop-size, and --roi-live-top-k must be positive")
     if not 0.0 < args.det_conf <= 1.0 or not 0.0 < args.seed_conf <= 1.0:
         parser.error("--det-conf and --seed-conf must be in (0, 1]")
     if any(v < 0 for v in args.lost_frames_grid):
@@ -119,6 +127,7 @@ def main(argv: list[str] | None = None) -> int:
         metadata_path = reports_dir / "video_ablation_metadata.json"
 
         best_configs: dict[str, dict[str, float | int]] | None = None
+        best_configs_640: dict[str, dict[str, float | int]] | None = None
         best_lost_frames = int(args.lost_frames_grid[0])
 
         if args.stage in ("all", "val"):
@@ -137,6 +146,8 @@ def main(argv: list[str] | None = None) -> int:
                 ablation_dir,
                 trackers=tuple(dict.fromkeys(args.trackers)),
                 lost_frames_candidates=tuple(dict.fromkeys(args.lost_frames_grid)),
+                roi_calibration_modes=tuple(dict.fromkeys(args.roi_calibration_modes)),
+                roi_live_top_k=args.roi_live_top_k,
                 fps=args.fps,
                 det_conf=args.det_conf,
                 seed_conf=args.seed_conf,
@@ -144,16 +155,23 @@ def main(argv: list[str] | None = None) -> int:
                 resume=args.resume,
             )
             best_configs = val_res["best_tracker_configs"]
+            best_configs_640 = val_res["best_tracker_configs_640"]
             best_lost_frames = int(val_res["best_max_lost_frames"])
             meta = json.loads(metadata_path.read_text(encoding="utf-8")) if metadata_path.is_file() else {}
             meta.update({
                 "tracker_configs": best_configs,
+                "tracker_configs_640": best_configs_640,
                 "max_lost_frames": best_lost_frames,
                 "model_1280": str(model_1280),
                 "model_640": str(model_640),
             })
             metadata_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-            log.info("Val calibration complete. Best configs=%s | max_lost_frames=%d", best_configs, best_lost_frames)
+            log.info(
+                "Val calibration complete. Best 1280=%s | Best 640=%s | max_lost_frames=%d",
+                best_configs,
+                best_configs_640,
+                best_lost_frames,
+            )
 
         if args.stage in ("all", "test"):
             if best_configs is None:
@@ -163,6 +181,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 saved_meta = json.loads(metadata_path.read_text(encoding="utf-8"))
                 best_configs = saved_meta["tracker_configs"]
+                best_configs_640 = saved_meta.get("tracker_configs_640")
                 best_lost_frames = int(saved_meta["max_lost_frames"])
 
             test_seqs = load_curated_ablation_sequences(
@@ -179,6 +198,7 @@ def main(argv: list[str] | None = None) -> int:
                 mot_dataset_dir,
                 ablation_dir,
                 tracker_configs=best_configs,
+                tracker_configs_640=best_configs_640,
                 max_lost_frames=best_lost_frames,
                 modes=tuple(dict.fromkeys(args.modes)),
                 trackers=tuple(dict.fromkeys(args.trackers)),

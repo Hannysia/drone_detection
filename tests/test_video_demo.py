@@ -392,3 +392,50 @@ def test_transcode_to_h264_if_needed_handles_h264_and_ffmpeg(tmp_path, monkeypat
     assert "+faststart" in calls[0]
     assert out_video.read_bytes() == b"h264-bytes"
     assert not (tmp_path / "clip_h264.mp4").exists()
+
+
+def test_load_demo_defaults_and_app_route_tracker_configs_by_mode(tmp_path, monkeypatch):
+    import pandas as pd
+
+    legacy_meta = tmp_path / "legacy.json"
+    legacy_meta.write_text(
+        json.dumps({"tracker_configs": {"bytetrack": {"track_thresh": 0.7}}}),
+        encoding="utf-8",
+    )
+    legacy_defaults = video_demo.load_demo_defaults(legacy_meta)
+    assert legacy_defaults["tracker_configs_640"]["bytetrack"]["track_thresh"] == 0.7
+
+    split_meta = tmp_path / "split.json"
+    split_meta.write_text(
+        json.dumps({
+            "tracker_configs": {"bytetrack": {"track_thresh": 0.7, "match_thresh": 0.9, "track_buffer": 15}},
+            "tracker_configs_640": {"bytetrack": {"track_thresh": 0.35, "match_thresh": 0.8, "track_buffer": 30}},
+            "max_lost_frames": 7,
+        }),
+        encoding="utf-8",
+    )
+    split_defaults = video_demo.load_demo_defaults(split_meta)
+    assert split_defaults["tracker_configs"]["bytetrack"]["track_thresh"] == 0.7
+    assert split_defaults["tracker_configs_640"]["bytetrack"]["track_thresh"] == 0.35
+
+    app = _load_app_for_test(monkeypatch)
+    app._DETECTOR_CACHE.clear()
+    det = _WhiteBoxDetector()
+    monkeypatch.setattr(app, "build_demo_detector_pair", lambda: (det, det))
+    monkeypatch.setattr(app, "DEFAULT_METADATA_PATH", split_meta)
+
+    in_video = _write_synthetic_video(tmp_path / "clip.mp4", width=640, height=480, n_frames=2)
+    out_video = tmp_path / "out.mp4"
+    out_video.write_bytes(b"mp4")
+    seen = {}
+
+    def fake_process(video_path, **kwargs):
+        seen[kwargs["mode"]] = dict(kwargs["tracker_config"])
+        return {"output_video_path": out_video, "summary": {}, "per_frame_df": pd.DataFrame()}
+
+    monkeypatch.setattr(app, "process_video_file", fake_process)
+    app.run_demo_inference(str(in_video), "full_1280", "bytetrack", 7, 0.1, 0.1, 0.25, 0, True, True, True)
+    app.run_demo_inference(str(in_video), "roi_static", "bytetrack", 7, 0.1, 0.1, 0.25, 0, True, True, True)
+
+    assert seen["full_1280"]["track_thresh"] == 0.7
+    assert seen["roi_static"]["track_thresh"] == 0.35

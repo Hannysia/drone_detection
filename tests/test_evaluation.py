@@ -319,7 +319,7 @@ def test_evaluate_runs_on_test_stages_evaluates_and_cleans_up(tmp_path, monkeypa
     w_neg.write_bytes(b"pt")
 
     working = tmp_path / "working"
-    monkeypatch.setattr(evaluation.config, "WORKING_DIR", working)
+    monkeypatch.setenv("LOCAL_BASE_DIR", str(tmp_path))
     mock_eval = Mock(return_value={
         "metrics/precision(B)": 0.9,
         "metrics/recall(B)": 0.8,

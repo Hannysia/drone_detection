@@ -1663,11 +1663,13 @@ def load_video_ablation_reports(
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
 
     val_grid_csv = reports_dir / "val_tracker_grid.csv"
+    val_roi640_grid_csv = reports_dir / "val_roi640_tracker_grid.csv"
     val_roi_csv = reports_dir / "val_roi_calibration.csv"
     return {
         "results_df": results_df,
         "metadata": metadata,
         "val_grid_df": pd.read_csv(val_grid_csv) if val_grid_csv.is_file() else pd.DataFrame(),
+        "val_roi640_grid_df": pd.read_csv(val_roi640_grid_csv) if val_roi640_grid_csv.is_file() else pd.DataFrame(),
         "val_roi_df": pd.read_csv(val_roi_csv) if val_roi_csv.is_file() else pd.DataFrame(),
     }
 
@@ -1713,26 +1715,37 @@ def plot_val_tracker_calibration(
         ax.set_title(title, fontweight="bold")
         ax.set_xlabel(x_col.removeprefix("param_"))
         ax.set_ylabel("Val HOTA (%)")
-        ax.grid(True, alpha=0.25)
-
     if has_roi and val_roi_df is not None:
         ax_roi = flat_axes[2]
-        for tracker_name, color in (("bytetrack", "#2563eb"), ("ocsort", "#dc2626")):
-            sub_roi = val_roi_df[val_roi_df["tracker"] == tracker_name].sort_values("max_lost_frames")
-            if not sub_roi.empty:
-                ax_roi.plot(
-                    sub_roi["max_lost_frames"],
-                    sub_roi["HOTA"],
-                    marker="s",
-                    linewidth=2.0,
-                    color=color,
-                    label=f"{_TRACKER_LABELS.get(tracker_name, tracker_name)} HOTA",
+        roi_valid = val_roi_df.dropna(subset=["HOTA"])
+        if "mode" in roi_valid.columns:
+            for (mode, tracker_name), sub_roi in roi_valid.groupby(["mode", "tracker"], sort=True):
+                curve = sub_roi.groupby("max_lost_frames", as_index=False)["HOTA"].max().sort_values("max_lost_frames")
+                if not curve.empty:
+                    ax_roi.plot(
+                        curve["max_lost_frames"],
+                        curve["HOTA"],
+                        marker="s",
+                        linewidth=2.0,
+                        label=f"{_VIDEO_MODE_LABELS.get(str(mode), mode)} ({_TRACKER_LABELS.get(str(tracker_name), tracker_name)})",
+                    )
+        else:
+            for tracker_name, color in (("bytetrack", "#2563eb"), ("ocsort", "#dc2626")):
+                sub_roi = (
+                    roi_valid[roi_valid["tracker"] == tracker_name]
+                    .groupby("max_lost_frames", as_index=False)["HOTA"]
+                    .max()
+                    .sort_values("max_lost_frames")
                 )
-        ax_roi.set_title("ROI Hysteresis: max_lost_frames (Val)", fontweight="bold")
-        ax_roi.set_xlabel("max_lost_frames")
-        ax_roi.set_ylabel("Val HOTA (%)")
-        ax_roi.grid(True, alpha=0.25)
-        ax_roi.legend(loc="best", fontsize=8)
+                if not sub_roi.empty:
+                    ax_roi.plot(
+                        sub_roi["max_lost_frames"],
+                        sub_roi["HOTA"],
+                        marker="s",
+                        linewidth=2.0,
+                        color=color,
+                        label=f"{_TRACKER_LABELS.get(tracker_name, tracker_name)} HOTA",
+                    )
 
     _finalize_figure(fig, Path(save_path) if save_path is not None else None, show)
 
